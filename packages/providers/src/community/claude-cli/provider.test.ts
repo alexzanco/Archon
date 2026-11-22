@@ -155,7 +155,10 @@ describe('ClaudeCliProvider', () => {
       newSessionId: '11111111-1111-1111-1111-111111111111',
       schema: { type: 'object' },
     });
-    expect(args.slice(0, 5)).toEqual(['-p', 'p', '--output-format', 'stream-json', '--verbose']);
+    expect(args.slice(0, 4)).toEqual(['--print', '--output-format', 'stream-json', '--verbose']);
+    expect(args.slice(-2)).toEqual(['--', 'p']);
+    const frontmatter = buildClaudeArgs({ prompt: '---\nname: x\n---\nbody' });
+    expect(frontmatter.at(-2)).toBe('--');
     expect(args).toContain('--dangerously-skip-permissions');
     expect(args[args.indexOf('--model') + 1]).toBe('claude-opus-5-5');
     expect(args[args.indexOf('--session-id') + 1]).toBe('11111111-1111-1111-1111-111111111111');

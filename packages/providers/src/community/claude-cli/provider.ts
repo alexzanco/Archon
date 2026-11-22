@@ -261,8 +261,7 @@ export function buildClaudeArgs(input: {
   schema?: Record<string, unknown>;
 }): string[] {
   const args = [
-    '-p',
-    input.prompt,
+    '--print',
     '--output-format',
     'stream-json',
     '--verbose',
@@ -274,6 +273,9 @@ export function buildClaudeArgs(input: {
   if (input.resumeSessionId) args.push('--resume', input.resumeSessionId);
   else if (input.newSessionId) args.push('--session-id', input.newSessionId);
   if (input.schema) args.push('--json-schema', JSON.stringify(input.schema));
+  // A command file starts with `---` frontmatter; after `--` it is the prompt,
+  // not an option (2026-11-22: "error: unknown option '---'").
+  args.push('--', input.prompt);
   return args;
 }
 
