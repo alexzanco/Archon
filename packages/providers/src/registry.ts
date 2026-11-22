@@ -18,6 +18,7 @@ import { CodexProvider } from './codex/provider';
 import { CLAUDE_CAPABILITIES } from './claude/capabilities';
 import { CODEX_CAPABILITIES } from './codex/capabilities';
 import { registerAgyProvider } from './community/agy/registration';
+import { registerClaudeCliProvider } from './community/claude-cli/registration';
 import { registerCopilotProvider } from './community/copilot/registration';
 import { registerOpencodeProvider } from './community/opencode/registration';
 import { registerPiProvider } from './community/pi/registration';
@@ -181,6 +182,7 @@ export function registerCommunityProviders(): void {
   registerPiProvider();
   registerCopilotProvider();
   registerAgyProvider();
+  registerClaudeCliProvider();
 }
 
 /** @internal Test-only — clears the registry. Not for production use. */

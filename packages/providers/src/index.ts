@@ -103,3 +103,12 @@ export {
   type AgyProviderDefaults,
 } from './community/agy';
 export { resolveAgyBinaryPath } from './community/agy/binary-resolver';
+export {
+  CLAUDE_CLI_CAPABILITIES,
+  ClaudeCliJailError,
+  ClaudeCliProvider,
+  parseClaudeCliConfig,
+  readClaudeSetupToken,
+  registerClaudeCliProvider,
+  type ClaudeCliProviderDefaults,
+} from './community/claude-cli';
