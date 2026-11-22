@@ -127,21 +127,21 @@ describe('ClaudeCliProvider', () => {
 
   test('refuses without a setup token', async () => {
     delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
-    process.env.CLAUDE_CODE_OAUTH_TOKEN_FILE = join(tmpRoot, 'missing-token');
+    process.env.CLAUDE_OAUTH_TOKEN_FILE = join(tmpRoot, 'missing-token');
     const provider = new ClaudeCliProvider();
     await expect(
       collect(
         provider.sendQuery('hi', tmpRoot, undefined, { assistantConfig: { allowUnjailed: true } })
       )
     ).rejects.toThrow(/setup-token/);
-    delete process.env.CLAUDE_CODE_OAUTH_TOKEN_FILE;
+    delete process.env.CLAUDE_OAUTH_TOKEN_FILE;
   });
 
   test('token file must be private', () => {
     const file = join(tmpRoot, 'token');
     writeFileSync(file, `${TOKEN}\n`);
     chmodSync(file, 0o644);
-    const env = { HOME: tmpRoot, CLAUDE_CODE_OAUTH_TOKEN_FILE: file };
+    const env = { HOME: tmpRoot, CLAUDE_OAUTH_TOKEN_FILE: file };
     expect(readClaudeSetupToken(env)).toBeUndefined();
     chmodSync(file, 0o600);
     expect(readClaudeSetupToken(env)).toBe(TOKEN);

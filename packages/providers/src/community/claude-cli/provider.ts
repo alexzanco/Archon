@@ -41,7 +41,10 @@ const SESSION_MARKER = 'session.json';
 const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DEFAULT_CAPTURE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const TOKEN_ENV = 'CLAUDE_CODE_OAUTH_TOKEN';
-const TOKEN_FILE_ENV = 'CLAUDE_CODE_OAUTH_TOKEN_FILE';
+// Archon's strip-cwd-env deletes every CLAUDE_CODE_* variable except auth ones
+// at startup, so the file setting has its own prefix; the old name is a fallback.
+const TOKEN_FILE_ENV = 'CLAUDE_OAUTH_TOKEN_FILE';
+const LEGACY_TOKEN_FILE_ENV = 'CLAUDE_CODE_OAUTH_TOKEN_FILE';
 const DEFAULT_TOKEN_FILE = '.config/claude/oauth-token';
 const SETUP_HINT =
   'Run `claude setup-token` and save the token on one line in ~/.config/claude/oauth-token ' +
@@ -283,7 +286,10 @@ export function buildClaudeArgs(input: {
 export function readClaudeSetupToken(env: NodeJS.ProcessEnv = process.env): string | undefined {
   const direct = env[TOKEN_ENV]?.trim();
   if (direct) return direct;
-  const path = env[TOKEN_FILE_ENV] || join(env.HOME || homedir(), DEFAULT_TOKEN_FILE);
+  const path =
+    env[TOKEN_FILE_ENV] ||
+    env[LEGACY_TOKEN_FILE_ENV] ||
+    join(env.HOME || homedir(), DEFAULT_TOKEN_FILE);
   try {
     const info = lstatSync(path);
     if (!info.isFile() || (info.mode & 0o077) !== 0) return undefined;
