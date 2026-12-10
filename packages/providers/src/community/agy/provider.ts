@@ -26,6 +26,12 @@ import {
   type SupervisorSpec,
 } from '../shared/os-jail';
 import { AGY_CAPABILITIES } from './capabilities';
+import {
+  agyConversationDatabasePath,
+  agyTurnTokenUsage,
+  readAgyTokenTotals,
+  type AgyTokenTotals,
+} from './token-usage';
 import { resolveAgyBinaryPath } from './binary-resolver';
 import { parseAgyConfig, type AgyProviderDefaults } from './config';
 import {
@@ -106,13 +112,15 @@ export class AgyProvider implements IAgentProvider {
         }
       : createTranscriptCapture();
     // A resumed transcript keeps growing; tool rows before this offset belong to
-    // earlier turns. The jailed HOME is `author-home/` under the capture root.
+    // earlier turns.
     const previousTranscriptPath =
       previousCapture && resumeSessionId
-        ? agyTranscriptPath(
-            join(previousCapture, 'author-home', '.gemini', 'antigravity-cli'),
-            resumeSessionId
-          )
+        ? agyTranscriptPath(jailedAppDataDir(previousCapture), resumeSessionId)
+        : undefined;
+    // Likewise the conversation database already counts earlier turns' tokens.
+    const tokensBefore =
+      previousCapture && resumeSessionId
+        ? readTokenTotals(previousCapture, resumeSessionId)
         : undefined;
     const initialTranscriptOffset =
       previousTranscriptPath && existsSync(previousTranscriptPath)
@@ -200,10 +208,13 @@ export class AgyProvider implements IAgentProvider {
       const resultChunk: MessageChunk = {
         type: 'result',
         ...(sessionId ? { sessionId } : {}),
-        ...(retainTranscriptCapture && transcriptCapture
-          ? { captureRoot: transcriptCapture.directory }
-          : {}),
       };
+      // Token usage comes from the retained isolated HOME of a supervised run.
+      const tokensAfter =
+        run.usesSupervisor && sessionId
+          ? readTokenTotals(transcriptCapture.directory, sessionId)
+          : undefined;
+      if (tokensAfter) resultChunk.tokens = agyTurnTokenUsage(tokensAfter, tokensBefore);
       if (options?.outputFormat?.type === 'json_schema') {
         const structuredOutput = tryParseStructuredOutput(content);
         if (structuredOutput !== undefined) {
@@ -438,6 +449,23 @@ function wrapWithSupervisor(
     args: agyArgs,
   });
   return { ...command, env: environment, usesSupervisor: true };
+}
+
+/** AGY's app data directory inside the jailed HOME (`author-home/`) of a capture root. */
+function jailedAppDataDir(captureRoot: string): string {
+  return join(captureRoot, 'author-home', '.gemini', 'antigravity-cli');
+}
+
+/** Best-effort: token accounting must not fail a turn that already succeeded. */
+function readTokenTotals(captureRoot: string, conversationId: string): AgyTokenTotals | undefined {
+  try {
+    return readAgyTokenTotals(
+      agyConversationDatabasePath(jailedAppDataDir(captureRoot), conversationId)
+    );
+  } catch (error) {
+    getLog().warn({ err: error, conversationId }, 'agy.token_usage_read_failed');
+    return undefined;
+  }
 }
 
 function createTranscriptCapture(): AgyTranscriptCapture {

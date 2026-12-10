@@ -220,7 +220,6 @@ export class ClaudeCliProvider implements IAgentProvider {
       const chunk: MessageChunk = {
         type: 'result',
         ...(sessionId ? { sessionId } : {}),
-        ...(captureRoot ? { captureRoot } : {}),
         ...(resumeSessionId ? { resumed: true } : {}),
       };
       const tokens = tokenUsage(resultEvent);

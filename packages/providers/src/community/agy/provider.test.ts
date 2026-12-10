@@ -4,12 +4,14 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { Database } from 'bun:sqlite';
 import { afterAll, describe, expect, test } from 'bun:test';
 
 import type { MessageChunk, SendQueryOptions } from '../../types';
@@ -187,14 +189,7 @@ describe('AgyProvider', () => {
         },
       })
     );
-    expect(chunks).toEqual([
-      { type: 'assistant', content: 'jailed' },
-      { type: 'result', captureRoot: expect.any(String) },
-    ]);
-    const result = chunks.at(-1);
-    if (result?.type === 'result' && result.captureRoot) {
-      rmSync(result.captureRoot, { recursive: true, force: true });
-    }
+    expect(chunks).toEqual([{ type: 'assistant', content: 'jailed' }, { type: 'result' }]);
     const supervisorArgs = readFileSync(argsFile, 'utf8').trim().split('\n');
     expect(supervisorArgs).toContain('run');
     expect(supervisorArgs).toContain('--policy');
@@ -286,10 +281,7 @@ describe('AgyProvider', () => {
           },
         })
       );
-      const result = chunks.at(-1);
-      if (result?.type === 'result' && result.captureRoot) {
-        rmSync(result.captureRoot, { recursive: true, force: true });
-      }
+      expect(chunks.at(-1)).toEqual({ type: 'result' });
       const supervisorArgs = readFileSync(argsFile, 'utf8').trim().split('\n');
       expect(supervisorArgs).toContain('--seed-file');
       expect(supervisorArgs).toContain(
@@ -331,10 +323,7 @@ describe('AgyProvider', () => {
           },
         })
       );
-      const result = chunks.at(-1);
-      if (result?.type === 'result' && result.captureRoot) {
-        rmSync(result.captureRoot, { recursive: true, force: true });
-      }
+      expect(chunks.at(-1)).toEqual({ type: 'result' });
       expect(readFileSync(argsFile, 'utf8')).not.toContain('--seed-file');
     } finally {
       if (previousHome === undefined) delete process.env.HOME;
@@ -372,52 +361,91 @@ describe('AgyProvider', () => {
     expect(readFileSync(argsFile, 'utf8')).toContain('--sandbox');
   });
 
-  test('retains an accounting capture after a supervised run completes', async () => {
-    const fakeAgy = writeExecutable('agy-retained-capture', '#!/bin/sh\nexit 0\n');
-    const fakeSupervisor = writeExecutable(
-      'retained-capture-supervisor',
+  test('reports per-turn token usage from the retained conversation database', async () => {
+    const conversationId = 'e4c1a2b3-0e1d-4f02-baa6-061587e90cd4';
+    // AGY records one gen_metadata row per model step; the fake AGY installs a
+    // prepared database as its conversation database.
+    const fakeAgy = writeExecutable(
+      'agy-token-usage',
       `#!/bin/sh
-capture_root=""
 while [ "$#" -gt 0 ]; do
-  if [ "$1" = "--capture-root" ]; then
-    shift
-    capture_root="$1"
-  fi
+  if [ "$1" = "--log-file" ]; then shift; printf 'Print mode: conversation=%s, sending message\\n' "$AGY_CONVERSATION_ID" > "$1"; fi
   shift
 done
-mkdir -p "$capture_root/home/.config/antigravity"
-printf 'accounting metadata' > "$capture_root/home/.config/antigravity/gen_metadata"
-printf '%s' "jailed"
+mkdir -p "$HOME/.gemini/antigravity-cli/conversations"
+cp "$AGY_DB_SOURCE" "$HOME/.gemini/antigravity-cli/conversations/$AGY_CONVERSATION_ID.db"
+printf '%s' "counted"
 `
     );
-    const policy = join(tmpRoot, 'retained-capture-policy.json');
-    writeFileSync(policy, '{}');
-    const chunks = await collect(
-      new AgyProvider().sendQuery('retain accounting', tmpRoot, undefined, {
-        assistantConfig: { agyBinaryPath: fakeAgy, transcriptToolEvents: false },
-        nodeConfig: {
-          sandbox: {
-            os: 'bwrap',
-            policy_path: policy,
-            supervisor_bin: fakeSupervisor,
-            fail_closed: true,
-          },
-        },
-      })
+    const fakeSupervisor = writeExecutable(
+      'agy-token-usage-supervisor',
+      `#!/bin/sh
+capture_root=""
+while [ "$1" != "--" ]; do
+  if [ "$1" = "--capture-root" ]; then shift; capture_root="$1"; fi
+  shift
+done
+shift
+mkdir -p "$capture_root/author-home"
+HOME="$capture_root/author-home" exec "$@"
+`
     );
-    expect(chunks).toEqual([
-      { type: 'assistant', content: 'jailed' },
-      { type: 'result', captureRoot: expect.any(String) },
+    const policy = join(tmpRoot, 'token-usage-policy.json');
+    writeFileSync(policy, '{}');
+    const firstTurn = join(tmpRoot, 'token-usage-1.db');
+    const bothTurns = join(tmpRoot, 'token-usage-2.db');
+    writeGenMetadata(firstTurn, [
+      { newInput: 10, output: 3, cached: 7 },
+      { newInput: 20, output: 5, cached: 11 },
     ]);
-    const result = chunks.at(-1);
-    if (result?.type !== 'result' || !result.captureRoot) {
-      throw new Error('supervised run did not expose its retained capture root');
-    }
-    const captureRoot = result.captureRoot;
-    const metadata = join(captureRoot, 'home', '.config', 'antigravity', 'gen_metadata');
-    expect(existsSync(metadata)).toBe(true);
-    expect(readFileSync(metadata, 'utf8')).toBe('accounting metadata');
-    rmSync(captureRoot, { recursive: true, force: true });
+    writeGenMetadata(bothTurns, [
+      { newInput: 10, output: 3, cached: 7 },
+      { newInput: 20, output: 5, cached: 11 },
+      { newInput: 4, output: 2, cached: 100 },
+    ]);
+    const options = (dbSource: string): SendQueryOptions => ({
+      env: { AGY_CONVERSATION_ID: conversationId, AGY_DB_SOURCE: dbSource },
+      assistantConfig: { agyBinaryPath: fakeAgy, transcriptToolEvents: false },
+      nodeConfig: {
+        sandbox: {
+          os: 'bwrap',
+          policy_path: policy,
+          supervisor_bin: fakeSupervisor,
+          fail_closed: true,
+        },
+      },
+    });
+
+    const first = await collect(
+      new AgyProvider().sendQuery('count', tmpRoot, undefined, options(firstTurn))
+    );
+    expect(first.at(-1)).toEqual({
+      type: 'result',
+      sessionId: conversationId,
+      tokens: { input: 48, output: 8, total: 56 },
+    });
+    const database = join(
+      sessionsDir,
+      'agy',
+      conversationId,
+      'author-home',
+      '.gemini',
+      'antigravity-cli',
+      'conversations',
+      `${conversationId}.db`
+    );
+    expect(existsSync(database)).toBe(true);
+
+    // A resumed turn reports only its own steps.
+    const second = await collect(
+      new AgyProvider().sendQuery('again', tmpRoot, conversationId, options(bothTurns))
+    );
+    expect(second.at(-1)).toEqual({
+      type: 'result',
+      sessionId: conversationId,
+      tokens: { input: 104, output: 2, total: 106 },
+    });
+    rmSync(join(sessionsDir, 'agy', conversationId), { recursive: true, force: true });
   });
 
   test('resumes a jailed conversation in its original isolated HOME without replaying tool rows', async () => {
@@ -492,12 +520,9 @@ HOME="$capture_root/author-home" exec "$@"
       );
       const firstResult = first.at(-1);
       expect(firstResult).toMatchObject({ type: 'result', sessionId: conversationId });
-      if (firstResult?.type !== 'result' || !firstResult.captureRoot) {
-        throw new Error('first call had no capture root');
-      }
-      captureRoot = firstResult.captureRoot;
       // Renamed to the conversation id once AGY reported it.
-      expect(captureRoot).toBe(join(sessionsDir, 'agy', conversationId));
+      captureRoot = join(sessionsDir, 'agy', conversationId);
+      expect(existsSync(join(captureRoot, 'session.json'))).toBe(true);
       const freshArgs = readFileSync(join(argsDir, 'fresh-args.txt'), 'utf8').trim().split('\n');
       const pendingRoot = freshArgs[freshArgs.indexOf('--capture-root') + 1];
       expect(pendingRoot).toMatch(/\/provider-sessions\/agy\/\.pending-[^/]+$/);
@@ -509,11 +534,7 @@ HOME="$capture_root/author-home" exec "$@"
       expect(second.find(chunk => chunk.type === 'tool')).toMatchObject({
         toolInput: { CommandLine: 'true' },
       });
-      expect(second.at(-1)).toMatchObject({
-        type: 'result',
-        sessionId: conversationId,
-        captureRoot,
-      });
+      expect(second.at(-1)).toMatchObject({ type: 'result', sessionId: conversationId });
       expect(readFileSync(join(captureRoot, 'author-home', 'resumed-id'), 'utf8')).toBe(
         conversationId
       );
@@ -589,14 +610,14 @@ done
       },
     };
     const first = await collect(new AgyProvider().sendQuery('first', tmpRoot, undefined, options));
-    const result = first.at(-1);
-    if (result?.type !== 'result' || !result.captureRoot) throw new Error('no capture root');
+    expect(first.at(-1)).toMatchObject({ type: 'result', sessionId: conversationId });
+    const captureRoot = join(sessionsDir, 'agy', conversationId);
     const old = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
-    utimesSync(result.captureRoot, old, old);
+    utimesSync(captureRoot, old, old);
     await expect(
       collect(new AgyProvider().sendQuery('second', tmpRoot, conversationId, options))
     ).rejects.toThrow(/no retained capture root or has expired/);
-    expect(existsSync(result.captureRoot)).toBe(false);
+    expect(existsSync(captureRoot)).toBe(false);
   });
 
   test('keeps a successful run when the session folder cannot be renamed', async () => {
@@ -635,12 +656,15 @@ printf '%s' "answer"
         },
       })
     );
-    const result = chunks.at(-1);
-    expect(result).toMatchObject({ type: 'result', sessionId: conversationId });
-    if (result?.type !== 'result' || !result.captureRoot) throw new Error('no capture root');
-    expect(result.captureRoot).toMatch(/\/agy\/\.pending-[^/]+$/);
+    expect(chunks.at(-1)).toMatchObject({ type: 'result', sessionId: conversationId });
     expect(existsSync(join(blocker, 'occupied'))).toBe(true);
-    rmSync(result.captureRoot, { recursive: true, force: true });
+    // The run's folder stays pending (and is pruned later).
+    const pending = readdirSync(join(sessionsDir, 'agy')).filter(name =>
+      name.startsWith('.pending-')
+    );
+    expect(pending.some(name => existsSync(join(sessionsDir, 'agy', name, 'session.json')))).toBe(
+      true
+    );
     rmSync(blocker, { recursive: true, force: true });
   });
 
@@ -894,4 +918,40 @@ function writeExecutable(name: string, content: string): string {
   writeFileSync(path, content);
   chmodSync(path, 0o755);
   return path;
+}
+
+function varint(value: number): number[] {
+  const bytes: number[] = [];
+  let rest = value;
+  for (;;) {
+    const byte = rest & 0x7f;
+    rest = Math.floor(rest / 128);
+    bytes.push(rest ? byte | 0x80 : byte);
+    if (!rest) return bytes;
+  }
+}
+
+/** A conversation database shaped like AGY's (see token-usage.ts). */
+function writeGenMetadata(
+  path: string,
+  steps: { newInput: number; output: number; cached: number }[]
+): void {
+  const database = new Database(path, { create: true });
+  database.run('CREATE TABLE gen_metadata (idx INTEGER, data BLOB)');
+  steps.forEach((step, index) => {
+    const fields = [
+      [1, 1020],
+      [2, step.newInput],
+      [3, step.output],
+      [5, step.cached],
+    ].flatMap(([field, value]) => [...varint(field * 8), ...varint(value)]);
+    const blob = new Uint8Array([
+      ...new TextEncoder().encode('prefix'),
+      0x12,
+      fields.length,
+      ...fields,
+    ]);
+    database.run('INSERT INTO gen_metadata VALUES (?, ?)', [index + 1, blob]);
+  });
+  database.close();
 }
