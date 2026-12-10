@@ -4,14 +4,10 @@ import { join } from 'node:path';
 import { afterAll, beforeEach, describe, expect, test } from 'bun:test';
 
 import type { MessageChunk, SendQueryOptions } from '../../types';
-import {
-  ClaudeCliJailError,
-  ClaudeCliProvider,
-  buildClaudeArgs,
-  readClaudeSetupToken,
-  streamChunks,
-  supervisedStdout,
-} from './provider';
+import { readClaudeSetupToken } from './auth';
+import { ClaudeCliJailError, buildClaudeArgs, supervisedStdout } from './process';
+import { ClaudeCliProvider } from './provider';
+import { streamChunks } from './stream';
 
 const tmpRoot = mkdtempSync(join(tmpdir(), 'archon-claude-cli-test-'));
 const sessionsDir = join(tmpRoot, 'provider-sessions');

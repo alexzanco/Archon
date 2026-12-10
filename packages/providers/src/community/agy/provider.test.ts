@@ -15,7 +15,9 @@ import { Database } from 'bun:sqlite';
 import { afterAll, describe, expect, test } from 'bun:test';
 
 import type { MessageChunk, SendQueryOptions } from '../../types';
-import { AgyProvider, OsJailUnavailableError, assertModelPinHonoured } from './provider';
+import { OsJailUnavailableError } from '../shared/os-jail';
+import { assertModelPinHonoured } from './checks';
+import { AgyProvider } from './provider';
 import { readAgyToolChunksFromTranscript } from './transcript-tools';
 
 const tmpRoot = mkdtempSync(join(tmpdir(), 'archon-agy-provider-'));
