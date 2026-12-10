@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { join } from 'node:path';
 import { createLogger } from '@archon/paths';
 
 import type {
@@ -22,6 +22,13 @@ import type {
   SendQueryOptions,
   TokenUsage,
 } from '../../types';
+import {
+  buildSupervisedCommand,
+  parseSupervisorSpec,
+  resolveExecutable,
+  resolveSupervisorPath,
+  type SupervisorSpec,
+} from '../shared/os-jail';
 import { CLAUDE_CLI_CAPABILITIES } from './capabilities';
 import { parseClaudeCliConfig } from './config';
 
@@ -76,12 +83,6 @@ export class ClaudeCliJailError extends Error {
     super(message);
     this.name = 'ClaudeCliJailError';
   }
-}
-
-interface SupervisorSpec {
-  policyPath: string;
-  supervisorBin: string;
-  failClosed: boolean;
 }
 
 interface SessionMarker {
@@ -268,7 +269,7 @@ export function buildClaudeArgs(input: {
     '--output-format',
     'stream-json',
     '--verbose',
-    // The bwrap jail is the boundary; inside it the author must run its tools.
+    // The OS jail is the boundary; inside it the CLI must be free to run its tools.
     '--dangerously-skip-permissions',
   ];
   if (input.model) args.push('--model', input.model);
@@ -277,7 +278,7 @@ export function buildClaudeArgs(input: {
   else if (input.newSessionId) args.push('--session-id', input.newSessionId);
   if (input.schema) args.push('--json-schema', JSON.stringify(input.schema));
   // A command file starts with `---` frontmatter; after `--` it is the prompt,
-  // not an option (2026-11-22: "error: unknown option '---'").
+  // not an option (otherwise: "error: unknown option '---'").
   args.push('--', input.prompt);
   return args;
 }
@@ -319,43 +320,27 @@ function wrapWithSupervisor(
   captureRoot: string,
   reuse: boolean
 ): { command: string; args: string[] } {
-  const supervisorPath = resolveExecutable(spec.supervisorBin);
+  const createError = (message: string): Error => new ClaudeCliJailError(message);
+  // claude-cli never runs unconfined once a node declares a jail, even with
+  // fail_closed: false; only assistants.claude-cli.allowUnjailed permits that.
+  const supervisorPath = resolveSupervisorPath(spec, createError);
   if (!supervisorPath) {
-    if (spec.failClosed) {
-      throw new ClaudeCliJailError(
-        `supervisor binary ${spec.supervisorBin} is unavailable; refusing to run unconfined`
-      );
-    }
-    throw new ClaudeCliJailError(`supervisor binary ${spec.supervisorBin} is unavailable`);
+    throw createError(`supervisor binary ${spec.supervisorBin} is unavailable`);
   }
   const passEnv = [TOKEN_ENV, ...Object.keys(JAIL_ENV)].flatMap(name => ['--pass-env', name]);
-  return {
-    command: supervisorPath,
-    args: [
-      'run',
-      '--policy',
-      spec.policyPath,
-      '--capture-root',
-      captureRoot,
-      ...(reuse ? ['--reuse-capture-root'] : []),
-      ...passEnv,
-      '--',
-      binary,
-      ...args,
-    ],
-  };
+  return buildSupervisedCommand({
+    supervisorPath,
+    policyPath: spec.policyPath,
+    captureRoot,
+    reuseCaptureRoot: reuse,
+    extraArgs: passEnv,
+    binary,
+    args,
+  });
 }
 
 export function resolveSupervisor(rawSandbox: unknown): SupervisorSpec | undefined {
-  if (!rawSandbox || typeof rawSandbox !== 'object') return undefined;
-  const sandbox = rawSandbox as Record<string, unknown>;
-  if (sandbox.os !== 'bwrap') return undefined;
-  const policyPath = stringValue(sandbox.policy_path);
-  const supervisorBin = stringValue(sandbox.supervisor_bin);
-  if (!policyPath || !supervisorBin) {
-    throw new ClaudeCliJailError('sandbox.os=bwrap requires policy_path and supervisor_bin');
-  }
-  return { policyPath, supervisorBin, failClosed: sandbox.fail_closed !== false };
+  return parseSupervisorSpec(rawSandbox, message => new ClaudeCliJailError(message));
 }
 
 function resolveClaudeBinary(configured?: string): string {
@@ -369,16 +354,6 @@ function resolveClaudeBinary(configured?: string): string {
   const found = resolveExecutable('claude');
   if (!found) throw new Error('claude binary not found on PATH; install Claude Code.');
   return found;
-}
-
-function resolveExecutable(requested: string): string | undefined {
-  if (requested.includes('/')) return existsSync(requested) ? requested : undefined;
-  for (const dir of (process.env.PATH ?? '').split(delimiter)) {
-    if (!dir) continue;
-    const candidate = join(dir, requested);
-    if (existsSync(candidate)) return candidate;
-  }
-  return undefined;
 }
 
 /** The supervisor prints one JSON object; the CLI's own stdout is its `stdout`. */

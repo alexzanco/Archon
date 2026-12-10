@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, dirname, join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createLogger } from '@archon/paths';
 
 import type {
@@ -24,6 +24,13 @@ import {
   augmentPromptForJsonSchema,
   tryParseStructuredOutput,
 } from '../../shared/structured-output';
+import {
+  OsJailUnavailableError,
+  buildSupervisedCommand,
+  parseSupervisorSpec,
+  resolveSupervisorPath,
+  type SupervisorSpec,
+} from '../shared/os-jail';
 import { AGY_CAPABILITIES } from './capabilities';
 import { resolveAgyBinaryPath } from './binary-resolver';
 import { parseAgyConfig, type AgyProviderDefaults } from './config';
@@ -43,22 +50,7 @@ interface AgyRunOptions {
   supervisor?: SupervisorSpec;
 }
 
-interface SupervisorSpec {
-  /** A policy assembled by the trusted staging CLI for this exact instance. */
-  policyPath: string;
-  /** An explicit consumer-owned supervisor executable, never an import path. */
-  supervisorBin: string;
-  failClosed: boolean;
-}
-
-export class OsJailUnavailableError extends Error {
-  readonly code = 'OS_JAIL_UNAVAILABLE';
-
-  constructor(message: string) {
-    super(message);
-    this.name = 'OsJailUnavailableError';
-  }
-}
+export { OsJailUnavailableError };
 
 interface AgyTranscriptCapture {
   directory: string;
@@ -254,8 +246,8 @@ export class AgyProvider implements IAgentProvider {
  * yet, so the first resolution attempt necessarily misses. It then calls
  * `fetchAvailableModels` and resolves the pin for real, roughly two seconds
  * later. Treating the bootstrap line alone as proof of a downgrade failed run
- * 670d7c62 after the author had already produced a correct artifact, on a run
- * where the model *was* honoured:
+ * 670d7c62 after the CLI had already produced a correct result, on a run where
+ * the model *was* honoured:
  *
  *   21:58:04.417  Model ID gemini-3.6-flash-medium not in local config, defaulting to CCPA
  *   21:58:04.938  Auth mode is unspecified, skipping fetchAvailableModels
@@ -275,7 +267,7 @@ function resolveRunOptions(
   options: SendQueryOptions | undefined
 ): AgyRunOptions {
   const nodeConfig = options?.nodeConfig;
-  const supervisor = resolveSupervisor(nodeConfig?.sandbox);
+  const supervisor = parseSupervisorSpec(nodeConfig?.sandbox);
   const nodeSandbox = nodeConfig?.sandbox;
   const providerSandbox = resolveSandbox(nodeSandbox, config.sandbox);
   return {
@@ -418,24 +410,6 @@ function startAgyPrint(
   return { done, usesSupervisor: wrapped.usesSupervisor };
 }
 
-/**
- * Resolve the sandbox supervisor binary to an executable path. Accepts an
- * explicit path (containing a slash) or a bare command name looked up on PATH.
- * Returns undefined when nothing executable is found; callers decide whether that
- * is fatal (fail_closed) or a permitted unconfined fallback.
- */
-function resolveSupervisorBinary(requested: string): string | undefined {
-  if (requested.includes('/')) {
-    return existsSync(requested) ? requested : undefined;
-  }
-  for (const dir of (process.env.PATH ?? '').split(delimiter)) {
-    if (!dir) continue;
-    const candidate = join(dir, requested);
-    if (existsSync(candidate)) return candidate;
-  }
-  return undefined;
-}
-
 function wrapWithSupervisor(
   binaryPath: string,
   agyArgs: string[],
@@ -445,44 +419,32 @@ function wrapWithSupervisor(
   reuseCaptureRoot: boolean
 ): WrappedAgy {
   if (!spec) return { command: binaryPath, args: agyArgs, env: environment, usesSupervisor: false };
-  const supervisorPath = resolveSupervisorBinary(spec.supervisorBin);
+  const supervisorPath = resolveSupervisorPath(spec);
   if (!supervisorPath) {
-    // A fail_closed node must never silently run unconfined when its enforcement
-    // binary cannot be resolved.
-    if (spec.failClosed) {
-      throw new OsJailUnavailableError(
-        `supervisor binary ${spec.supervisorBin} is unavailable; ` +
-          'refusing to run a fail_closed author unconfined'
-      );
-    }
+    // fail_closed: false explicitly permits an unconfined run.
     return { command: binaryPath, args: agyArgs, env: environment, usesSupervisor: false };
   }
   const tokenPath = process.env.HOME
     ? join(process.env.HOME, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
     : undefined;
+  // A fresh isolated HOME has no AGY login; seed the host's token file into it.
+  // A reused HOME already holds it.
   const seedArgs =
     !reuseCaptureRoot && tokenPath && existsSync(tokenPath)
       ? ['--seed-file', `${tokenPath}:.gemini/antigravity-cli/antigravity-oauth-token`]
       : [];
-  // The trusted stage CLI owns policy construction.  Keep Archon as a router:
-  // it receives the resolved per-instance path and prefixes the provider command.
-  return {
-    command: supervisorPath,
-    args: [
-      'run',
-      '--policy',
-      spec.policyPath,
-      '--capture-root',
-      captureRoot,
-      ...(reuseCaptureRoot ? ['--reuse-capture-root'] : []),
-      ...seedArgs,
-      '--',
-      binaryPath,
-      ...agyArgs,
-    ],
-    env: environment,
-    usesSupervisor: true,
-  };
+  // Archon never builds the policy: it passes the per-node policy path through
+  // and prefixes the AGY command with the supervisor.
+  const command = buildSupervisedCommand({
+    supervisorPath,
+    policyPath: spec.policyPath,
+    captureRoot,
+    reuseCaptureRoot,
+    extraArgs: seedArgs,
+    binary: binaryPath,
+    args: agyArgs,
+  });
+  return { ...command, env: environment, usesSupervisor: true };
 }
 
 function createTranscriptCapture(): AgyTranscriptCapture {
@@ -596,18 +558,6 @@ function resolveSandbox(rawSandbox: unknown, configSandbox: boolean | undefined)
     if (record.os !== undefined) return false;
   }
   return configSandbox ?? false;
-}
-
-function resolveSupervisor(rawSandbox: unknown): SupervisorSpec | undefined {
-  if (!rawSandbox || typeof rawSandbox !== 'object') return undefined;
-  const sandbox = rawSandbox as Record<string, unknown>;
-  if (sandbox.os !== 'bwrap') return undefined;
-  const policyPath = stringFromNode(sandbox.policy_path);
-  const supervisorBin = stringFromNode(sandbox.supervisor_bin);
-  if (!policyPath || !supervisorBin) {
-    throw new OsJailUnavailableError('sandbox.os=bwrap requires policy_path and supervisor_bin');
-  }
-  return { policyPath, supervisorBin, failClosed: sandbox.fail_closed !== false };
 }
 
 function stringFromNode(value: unknown): string | undefined {

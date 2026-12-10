@@ -209,6 +209,35 @@ describe('ClaudeCliProvider', () => {
     rmSync(captureRoot, { recursive: true, force: true });
   });
 
+  test('fails closed when the supervisor binary cannot be resolved', async () => {
+    const claude = fakeClaude(
+      'claude-no-supervisor',
+      streamJson('66666666-6666-6666-6666-666666666666')
+    );
+    const provider = new ClaudeCliProvider();
+    await expect(
+      collect(
+        provider.sendQuery(
+          'hi',
+          tmpRoot,
+          undefined,
+          jailed(join(tmpRoot, 'missing-supervisor'), {
+            assistantConfig: { claudeBinaryPath: claude },
+          })
+        )
+      )
+    ).rejects.toBeInstanceOf(ClaudeCliJailError);
+    // fail_closed: false still never runs claude-cli unconfined.
+    const lenient = jailed(join(tmpRoot, 'missing-supervisor'), {
+      assistantConfig: { claudeBinaryPath: claude },
+    });
+    (lenient.nodeConfig?.sandbox as Record<string, unknown>).fail_closed = false;
+    await expect(collect(provider.sendQuery('hi', tmpRoot, undefined, lenient))).rejects.toThrow(
+      /supervisor binary .* is unavailable/
+    );
+    expect(existsSync(join(tmpRoot, 'claude-no-supervisor.args'))).toBe(false);
+  });
+
   test('reports an authentication failure with the setup hint', async () => {
     const claude = fakeClaude(
       'claude-unauth',
