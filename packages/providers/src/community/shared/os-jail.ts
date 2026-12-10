@@ -1,5 +1,6 @@
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -7,11 +8,13 @@ import {
   renameSync,
   rmSync,
   statSync,
+  type Stats,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
-import { delimiter, join } from 'node:path';
-import { createLogger, expandTilde, getArchonHome } from '@archon/paths';
+import { tmpdir } from 'node:os';
+import { delimiter, isAbsolute, join } from 'node:path';
+import { createLogger, expandTilde } from '@archon/paths';
 
 /**
  * OS-jail support shared by the community providers that run a CLI inside an
@@ -35,7 +38,9 @@ import { createLogger, expandTilde, getArchonHome } from '@archon/paths';
  *   `<dir>/author-home/` and uses it as the CLI's `HOME`, and makes `<dir>`
  *   writable inside the jail at the same path, so files the CLI writes (log
  *   files, transcripts, its own session state) are readable by Archon while the
- *   CLI runs and after it exits.
+ *   CLI runs and after it exits. The directory must sit under a runtime parent
+ *   the supervisor allows (`zanco-sandbox` accepts only /tmp and
+ *   `$XDG_RUNTIME_DIR`), which is why the default sessions root lives there.
  * - `--reuse-capture-root`: resume a session. The directory is not empty; the
  *   supervisor must reuse the existing `author-home/` instead of refusing.
  * - Provider extras, before `--`:
@@ -56,14 +61,20 @@ import { createLogger, expandTilde, getArchonHome } from '@archon/paths';
  *
  * ## Session folders
  *
- * Capture roots live at `<sessions root>/<providerId>/<sessionId>`, where the
- * sessions root is `ARCHON_PROVIDER_SESSIONS_DIR` or `<ARCHON_HOME>/provider-sessions`.
+ * Capture roots live at `<sessions root>/<providerId>/<sessionId>`. The
+ * sessions root is the first of:
+ *   1. `ARCHON_PROVIDER_SESSIONS_DIR`, when set;
+ *   2. `$XDG_RUNTIME_DIR/archon-provider-sessions`, when `XDG_RUNTIME_DIR` is an
+ *      absolute path to an existing directory;
+ *   3. `<os.tmpdir()>/archon-provider-sessions-<uid>`.
+ * The root is created 0700 and refused when it is a symlink, not a directory,
+ * owned by another user, or open to group/other: in a shared /tmp anyone could
+ * otherwise pre-create it.
  * A resume opens `<sessionId>` directly; nothing scans for it. A provider that
  * only learns its session id after the run (agy) starts in a `.pending-*`
  * folder and renames it once the id is known. Folders untouched for longer
  * than `ARCHON_PROVIDER_SESSION_RETENTION_MS` (default 7 days) are pruned.
- * Note that a supervisor may restrict where a capture root can live (for
- * example to /tmp); point `ARCHON_PROVIDER_SESSIONS_DIR` there when it does.
+ * Both runtime locations are usually tmpfs, so sessions do not survive a reboot.
  */
 
 export interface SupervisorSpec {
@@ -189,13 +200,73 @@ function getLog(): ReturnType<typeof createLogger> {
   return cachedLog;
 }
 
+/**
+ * The sessions root, in the resolution order documented above. Not created.
+ */
+export function resolveSessionsRoot(): string {
+  const configured = process.env[SESSIONS_DIR_ENV];
+  if (configured) return expandTilde(configured);
+  const runtimeDir = process.env.XDG_RUNTIME_DIR;
+  if (runtimeDir && isAbsolute(runtimeDir) && isExistingDirectory(runtimeDir)) {
+    return join(runtimeDir, 'archon-provider-sessions');
+  }
+  const uid = process.getuid?.();
+  return join(
+    tmpdir(),
+    uid === undefined ? 'archon-provider-sessions' : `archon-provider-sessions-${uid}`
+  );
+}
+
 /** `<sessions root>/<providerId>`, created private (0700) when missing. */
 export function providerSessionsRoot(providerId: string): string {
-  const configured = process.env[SESSIONS_DIR_ENV];
-  const base = configured ? expandTilde(configured) : join(getArchonHome(), 'provider-sessions');
+  const base = resolveSessionsRoot();
+  ensurePrivateRoot(base);
   const root = join(base, providerId);
   mkdirSync(root, { recursive: true, mode: 0o700 });
   return root;
+}
+
+/**
+ * Create the sessions root (0700) when it is missing. Refuse an existing one
+ * that another user could read, replace or redirect: a symlink, a
+ * non-directory, someone else's directory, or one with any group/other
+ * permission bits. Checked before anything is created under it.
+ */
+function ensurePrivateRoot(directory: string): void {
+  let stats = lstatIfPresent(directory);
+  if (!stats) {
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    stats = lstatSync(directory);
+  }
+  const uid = process.getuid?.();
+  let problem: string | undefined;
+  if (stats.isSymbolicLink()) problem = 'is a symlink';
+  else if (!stats.isDirectory()) problem = 'is not a directory';
+  else if (uid !== undefined && stats.uid !== uid)
+    problem = `is owned by uid ${stats.uid}, not ${uid}`;
+  else if (uid !== undefined && (stats.mode & 0o077) !== 0) {
+    problem = `has mode ${(stats.mode & 0o777).toString(8)}; expected no group/other access (0700)`;
+  }
+  if (problem) {
+    throw new Error(`Provider sessions root ${directory} ${problem}; refusing to use it`);
+  }
+}
+
+function lstatIfPresent(path: string): Stats | undefined {
+  try {
+    return lstatSync(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+}
+
+function isExistingDirectory(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 /**

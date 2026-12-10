@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   rmSync,
   statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
@@ -22,6 +23,7 @@ import {
   providerSessionsRoot,
   pruneExpiredSessionFolders,
   resolveExecutable,
+  resolveSessionsRoot,
   resolveSupervisorPath,
   writeSessionMarker,
 } from './os-jail';
@@ -44,6 +46,22 @@ function writeExecutable(name: string): string {
   writeFileSync(path, '#!/bin/sh\nexit 0\n');
   chmodSync(path, 0o755);
   return path;
+}
+
+function withEnv<T>(values: Record<string, string | undefined>, run: () => T): T {
+  const previous = Object.fromEntries(Object.keys(values).map(key => [key, process.env[key]]));
+  const apply = (entries: Record<string, string | undefined>): void => {
+    for (const [key, value] of Object.entries(entries)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  };
+  apply(values);
+  try {
+    return run();
+  } finally {
+    apply(previous);
+  }
 }
 
 function withPath<T>(path: string, run: () => T): T {
@@ -181,20 +199,67 @@ describe('buildSupervisedCommand', () => {
 });
 
 describe('session folders', () => {
-  test('roots under ARCHON_PROVIDER_SESSIONS_DIR, then ARCHON_HOME', () => {
+  test('roots under ARCHON_PROVIDER_SESSIONS_DIR when set', () => {
+    expect(resolveSessionsRoot()).toBe(sessionsDir);
     expect(providerSessionsRoot('demo')).toBe(join(sessionsDir, 'demo'));
+    expect(statSync(sessionsDir).mode & 0o777).toBe(0o700);
     expect(statSync(join(sessionsDir, 'demo')).mode & 0o777).toBe(0o700);
-    const home = join(tmpRoot, 'archon-home');
-    const previousHome = process.env.ARCHON_HOME;
-    delete process.env.ARCHON_PROVIDER_SESSIONS_DIR;
-    process.env.ARCHON_HOME = home;
-    try {
-      expect(providerSessionsRoot('demo')).toBe(join(home, 'provider-sessions', 'demo'));
-    } finally {
-      process.env.ARCHON_PROVIDER_SESSIONS_DIR = sessionsDir;
-      if (previousHome === undefined) delete process.env.ARCHON_HOME;
-      else process.env.ARCHON_HOME = previousHome;
+  });
+
+  test('defaults to $XDG_RUNTIME_DIR when it is an existing absolute directory', () => {
+    const runtimeDir = join(tmpRoot, 'runtime');
+    mkdirSync(runtimeDir, { mode: 0o700 });
+    withEnv({ ARCHON_PROVIDER_SESSIONS_DIR: undefined, XDG_RUNTIME_DIR: runtimeDir }, () => {
+      const expected = join(runtimeDir, 'archon-provider-sessions');
+      expect(resolveSessionsRoot()).toBe(expected);
+      expect(providerSessionsRoot('demo')).toBe(join(expected, 'demo'));
+      expect(statSync(expected).mode & 0o777).toBe(0o700);
+    });
+  });
+
+  test('falls back to a per-user folder in the temp dir', () => {
+    const tempDir = join(tmpRoot, 'tmp');
+    mkdirSync(tempDir, { mode: 0o700 });
+    const expected = join(tempDir, `archon-provider-sessions-${process.getuid?.()}`);
+    for (const runtimeDir of [undefined, '', 'relative/run', join(tmpRoot, 'missing-run')]) {
+      withEnv(
+        { ARCHON_PROVIDER_SESSIONS_DIR: undefined, XDG_RUNTIME_DIR: runtimeDir, TMPDIR: tempDir },
+        () => expect(resolveSessionsRoot()).toBe(expected)
+      );
     }
+    withEnv(
+      { ARCHON_PROVIDER_SESSIONS_DIR: undefined, XDG_RUNTIME_DIR: undefined, TMPDIR: tempDir },
+      () => {
+        expect(providerSessionsRoot('demo')).toBe(join(expected, 'demo'));
+        expect(statSync(expected).mode & 0o777).toBe(0o700);
+      }
+    );
+  });
+
+  test('refuses a symlinked, non-directory or group/other-accessible root', () => {
+    const real = join(tmpRoot, 'real-root');
+    mkdirSync(real, { mode: 0o700 });
+    const link = join(tmpRoot, 'linked-root');
+    symlinkSync(real, link);
+    const file = join(tmpRoot, 'file-root');
+    writeFileSync(file, '');
+    const open = join(tmpRoot, 'open-root');
+    mkdirSync(open);
+    chmodSync(open, 0o755);
+    const cases: [string, RegExp][] = [
+      [link, /is a symlink/],
+      [file, /is not a directory/],
+      [open, /has mode 755; expected no group\/other access/],
+    ];
+    for (const [root, message] of cases) {
+      withEnv({ ARCHON_PROVIDER_SESSIONS_DIR: root }, () => {
+        expect(() => providerSessionsRoot('demo')).toThrow(message);
+        expect(() => createSessionFolder('demo', SESSION)).toThrow(message);
+      });
+    }
+    expect(existsSync(join(open, 'demo'))).toBe(false);
+    // A root owned by another user is also refused; that needs a second uid and
+    // is not exercised here.
   });
 
   test('creates a named folder and opens it by session id', () => {
