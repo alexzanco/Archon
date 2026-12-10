@@ -178,7 +178,13 @@ export class AgyProvider implements IAgentProvider {
         run.usesSupervisor && sessionId
           ? readTokenTotals(transcriptCapture.directory, sessionId)
           : undefined;
-      if (tokensAfter) resultChunk.tokens = agyTurnTokenUsage(tokensAfter, tokensBefore);
+      if (tokensAfter) {
+        resultChunk.tokens = agyTurnTokenUsage(tokensAfter, tokensBefore);
+        getLog().info(
+          { conversationId: sessionId, resumed: tokensBefore !== undefined, ...resultChunk.tokens },
+          'agy.token_usage_completed'
+        );
+      }
       if (options?.outputFormat?.type === 'json_schema') {
         const structuredOutput = tryParseStructuredOutput(content);
         if (structuredOutput !== undefined) {
