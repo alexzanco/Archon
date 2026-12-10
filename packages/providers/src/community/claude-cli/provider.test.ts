@@ -14,9 +14,14 @@ import {
 } from './provider';
 
 const tmpRoot = mkdtempSync(join(tmpdir(), 'archon-claude-cli-test-'));
+const sessionsDir = join(tmpRoot, 'provider-sessions');
+const previousSessionsDir = process.env.ARCHON_PROVIDER_SESSIONS_DIR;
+process.env.ARCHON_PROVIDER_SESSIONS_DIR = sessionsDir;
 const TOKEN = 'sk-ant-oat01-test-token';
 
 afterAll(() => {
+  if (previousSessionsDir === undefined) delete process.env.ARCHON_PROVIDER_SESSIONS_DIR;
+  else process.env.ARCHON_PROVIDER_SESSIONS_DIR = previousSessionsDir;
   rmSync(tmpRoot, { recursive: true, force: true });
 });
 
@@ -82,7 +87,28 @@ function fakeClaude(name: string, stream: string): string {
 }
 
 /**
- * A fake kb-sandbox: records its own argv, runs the agent after `--` with only
+ * Like {@link fakeClaude}, but the canned stream reports the session id the
+ * provider asked for (`--session-id` or `--resume`), as the real CLI does.
+ */
+function fakeClaudeHonouringSession(name: string): string {
+  const out = join(tmpRoot, `${name}.stream`);
+  writeFileSync(out, `${streamJson('__SESSION__')}\n`);
+  return writeExecutable(
+    name,
+    '#!/bin/sh\n' +
+      `for arg in "$@"; do printf "%s\\n" "$arg"; done > "${tmpRoot}/${name}.args"\n` +
+      `env > "${tmpRoot}/${name}.env"\n` +
+      'session=""\n' +
+      'while [ "$#" -gt 0 ]; do\n' +
+      '  case "$1" in --session-id|--resume) shift; session="$1" ;; esac\n' +
+      '  shift\n' +
+      'done\n' +
+      `sed "s/__SESSION__/$session/g" "${out}"\n`
+  );
+}
+
+/**
+ * A fake supervisor: records its own argv, runs the agent after `--` with only
  * the --pass-env variables (as the real jail does) and prints the supervisor's
  * JSON envelope with the agent's stdout inside.
  */
@@ -169,8 +195,7 @@ describe('ClaudeCliProvider', () => {
   });
 
   test('runs inside the supervisor, passes only the token by name, and resumes in the same HOME', async () => {
-    const session = '22222222-2222-2222-2222-222222222222';
-    const claude = fakeClaude('claude-jailed', streamJson(session));
+    const claude = fakeClaudeHonouringSession('claude-jailed');
     const supervisor = fakeSupervisor('supervisor');
     const provider = new ClaudeCliProvider();
     const options = jailed(supervisor, { assistantConfig: { claudeBinaryPath: claude } });
@@ -188,16 +213,22 @@ describe('ClaudeCliProvider', () => {
     expect(childEnv).not.toContain('must-not-leak');
 
     const result = first.at(-1) as Extract<MessageChunk, { type: 'result' }>;
+    const session = result.sessionId as string;
+    const requested = readFileSync(join(tmpRoot, 'claude-jailed.args'), 'utf8').split('\n');
+    expect(session).toBe(requested[requested.indexOf('--session-id') + 1]);
     expect(result).toMatchObject({
       type: 'result',
-      sessionId: session,
       numTurns: 3,
       cost: 0.12,
       structuredOutput: { ok: true },
       tokens: { input: 150, output: 20 },
     });
-    const captureRoot = result.captureRoot as string;
-    expect(existsSync(join(captureRoot, 'session.json'))).toBe(true);
+    // The capture root is created at its final name, addressed by session id.
+    const captureRoot = join(sessionsDir, 'claude-cli', session);
+    expect(supervisorArgs[supervisorArgs.indexOf('--capture-root') + 1]).toBe(captureRoot);
+    expect(JSON.parse(readFileSync(join(captureRoot, 'session.json'), 'utf8'))).toEqual({
+      cwd: tmpRoot,
+    });
 
     const second = await collect(provider.sendQuery('fix it', tmpRoot, session, options));
     const resumedArgs = readFileSync(join(tmpRoot, 'supervisor.args'), 'utf8').split('\n');
@@ -206,7 +237,13 @@ describe('ClaudeCliProvider', () => {
     const claudeArgs = readFileSync(join(tmpRoot, 'claude-jailed.args'), 'utf8').split('\n');
     expect(claudeArgs[claudeArgs.indexOf('--resume') + 1]).toBe(session);
     expect(second.at(-1)).toMatchObject({ type: 'result', sessionId: session, resumed: true });
+    await expect(
+      collect(provider.sendQuery('elsewhere', join(tmpRoot, 'other-cwd'), session, options))
+    ).rejects.toThrow(/belongs to a different working directory/);
     rmSync(captureRoot, { recursive: true, force: true });
+    await expect(collect(provider.sendQuery('gone', tmpRoot, session, options))).rejects.toThrow(
+      /no retained capture root or has expired/
+    );
   });
 
   test('fails closed when the supervisor binary cannot be resolved', async () => {

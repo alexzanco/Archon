@@ -1,17 +1,7 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import {
-  existsSync,
-  mkdtempSync,
-  readFileSync,
-  readdirSync,
-  rmSync,
-  statSync,
-  utimesSync,
-  writeFileSync,
-} from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
 import { createLogger } from '@archon/paths';
 
 import type {
@@ -27,8 +17,12 @@ import {
 import {
   OsJailUnavailableError,
   buildSupervisedCommand,
+  claimSessionFolder,
+  createSessionFolder,
+  openSessionFolder,
   parseSupervisorSpec,
   resolveSupervisorPath,
+  writeSessionMarker,
   type SupervisorSpec,
 } from '../shared/os-jail';
 import { AGY_CAPABILITIES } from './capabilities';
@@ -36,7 +30,7 @@ import { resolveAgyBinaryPath } from './binary-resolver';
 import { parseAgyConfig, type AgyProviderDefaults } from './config';
 import {
   agyConversationIdFromLog,
-  agyTranscriptPathFromLog,
+  agyTranscriptPath,
   tailAgyToolChunksFromLog,
 } from './transcript-tools';
 
@@ -74,16 +68,8 @@ interface WrappedAgy {
   usesSupervisor: boolean;
 }
 
-const AGY_CAPTURE_PREFIX = 'archon-agy-';
-const AGY_SESSION_MARKER = 'session.json';
-const DEFAULT_AGY_CAPTURE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const PROVIDER_ID = 'agy';
 const AGY_CONVERSATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-interface AgySessionMarker {
-  sessionId: string;
-  cwd: string;
-  logFilePath: string;
-}
 
 let cachedLog: ReturnType<typeof createLogger> | undefined;
 function getLog(): ReturnType<typeof createLogger> {
@@ -109,20 +95,25 @@ export class AgyProvider implements IAgentProvider {
     // the capture root because the supervisor stores AGY's isolated HOME there.
     const previousCapture =
       resumeSessionId && runOptions.supervisor
-        ? findSessionCapture(resumeSessionId, cwd)
+        ? openSessionFolder(PROVIDER_ID, resumeSessionId, cwd, 'AGY conversation')
         : undefined;
-    const transcriptCapture = previousCapture
+    // A fresh run does not know its conversation id yet: it starts in a pending
+    // folder that is renamed to the id after the run.
+    const transcriptCapture: AgyTranscriptCapture = previousCapture
       ? {
-          directory: previousCapture.directory,
-          logFilePath: join(previousCapture.directory, `agy-${randomUUID()}.log`),
+          directory: previousCapture,
+          logFilePath: join(previousCapture, `agy-${randomUUID()}.log`),
         }
       : createTranscriptCapture();
-    const previousTranscriptPath = previousCapture
-      ? agyTranscriptPathFromLog(
-          readFileSync(previousCapture.marker.logFilePath, 'utf8'),
-          previousCapture.directory
-        )
-      : undefined;
+    // A resumed transcript keeps growing; tool rows before this offset belong to
+    // earlier turns. The jailed HOME is `author-home/` under the capture root.
+    const previousTranscriptPath =
+      previousCapture && resumeSessionId
+        ? agyTranscriptPath(
+            join(previousCapture, 'author-home', '.gemini', 'antigravity-cli'),
+            resumeSessionId
+          )
+        : undefined;
     const initialTranscriptOffset =
       previousTranscriptPath && existsSync(previousTranscriptPath)
         ? readFileSync(previousTranscriptPath, 'utf8').length
@@ -191,12 +182,14 @@ export class AgyProvider implements IAgentProvider {
         throw new Error(`AGY resumed a different conversation than ${resumeSessionId}`);
       }
       const sessionId = reportedSessionId ?? resumeSessionId;
-      if (run.usesSupervisor && sessionId) {
-        writeSessionMarker(transcriptCapture.directory, {
-          sessionId,
-          cwd,
-          logFilePath: transcriptCapture.logFilePath,
-        });
+      if (run.usesSupervisor && sessionId && AGY_CONVERSATION_ID.test(sessionId)) {
+        writeSessionMarker(transcriptCapture.directory, cwd);
+        if (!previousCapture) {
+          // On failure the folder stays pending: the run's result stands, but a
+          // later resume of this conversation fails with a clear error.
+          const claimed = claimSessionFolder(PROVIDER_ID, transcriptCapture.directory, sessionId);
+          if (claimed) transcriptCapture.directory = claimed;
+        }
       }
 
       const content = result.stdout.trim();
@@ -224,7 +217,7 @@ export class AgyProvider implements IAgentProvider {
       if (!retainTranscriptCapture) {
         rmSync(transcriptCapture.directory, { recursive: true, force: true });
       } else {
-        getLog().info({ captureRoot: transcriptCapture.directory }, 'agy.capture_retained');
+        getLog().info({ sessionDir: transcriptCapture.directory }, 'agy.capture_retained');
       }
     }
   }
@@ -448,83 +441,8 @@ function wrapWithSupervisor(
 }
 
 function createTranscriptCapture(): AgyTranscriptCapture {
-  pruneExpiredTranscriptCaptures();
-  const directory = mkdtempSync(join(tmpdir(), AGY_CAPTURE_PREFIX));
+  const directory = createSessionFolder(PROVIDER_ID);
   return { directory, logFilePath: join(directory, 'agy.log') };
-}
-
-function findSessionCapture(
-  sessionId: string,
-  cwd: string
-): { directory: string; marker: AgySessionMarker } {
-  if (!AGY_CONVERSATION_ID.test(sessionId)) {
-    throw new Error(`Invalid AGY conversation ID: ${sessionId}`);
-  }
-  pruneExpiredTranscriptCaptures();
-  for (const entry of readdirSync(tmpdir(), { withFileTypes: true })) {
-    if (!entry.isDirectory() || !entry.name.startsWith(AGY_CAPTURE_PREFIX)) continue;
-    const directory = join(tmpdir(), entry.name);
-    const markerPath = join(directory, AGY_SESSION_MARKER);
-    if (!existsSync(markerPath)) continue;
-    try {
-      const marker: unknown = JSON.parse(readFileSync(markerPath, 'utf8'));
-      if (!isAgySessionMarker(marker) || marker.sessionId !== sessionId) continue;
-      if (marker.cwd !== cwd) {
-        throw new Error(`AGY conversation ${sessionId} belongs to a different working directory`);
-      }
-      if (
-        dirname(marker.logFilePath) !== directory ||
-        !existsSync(join(directory, 'author-home')) ||
-        !existsSync(marker.logFilePath)
-      ) {
-        throw new Error(`AGY conversation ${sessionId} has no reusable isolated HOME`);
-      }
-      return { directory, marker };
-    } catch (error) {
-      if (error instanceof SyntaxError) continue;
-      throw error;
-    }
-  }
-  throw new Error(`AGY conversation ${sessionId} has no retained capture root or has expired`);
-}
-
-function isAgySessionMarker(value: unknown): value is AgySessionMarker {
-  if (!value || typeof value !== 'object') return false;
-  const marker = value as Record<string, unknown>;
-  return (
-    typeof marker.sessionId === 'string' &&
-    typeof marker.cwd === 'string' &&
-    typeof marker.logFilePath === 'string'
-  );
-}
-
-function writeSessionMarker(directory: string, marker: AgySessionMarker): void {
-  writeFileSync(join(directory, AGY_SESSION_MARKER), JSON.stringify(marker), { mode: 0o600 });
-  // Pruning uses capture-root mtime, so a resumed turn extends its lifetime.
-  const now = new Date();
-  utimesSync(directory, now, now);
-}
-
-function pruneExpiredTranscriptCaptures(now = Date.now()): void {
-  const retentionMs = captureRetentionMs();
-  for (const entry of readdirSync(tmpdir(), { withFileTypes: true })) {
-    if (!entry.isDirectory() || !entry.name.startsWith(AGY_CAPTURE_PREFIX)) continue;
-    const directory = join(tmpdir(), entry.name);
-    try {
-      if (now - statSync(directory).mtimeMs > retentionMs) {
-        rmSync(directory, { recursive: true, force: true });
-      }
-    } catch (error) {
-      getLog().warn({ err: error, captureRoot: directory }, 'agy.capture_prune_failed');
-    }
-  }
-}
-
-function captureRetentionMs(): number {
-  const configured = Number(process.env.ARCHON_AGY_CAPTURE_RETENTION_MS);
-  return Number.isFinite(configured) && configured > 0
-    ? configured
-    : DEFAULT_AGY_CAPTURE_RETENTION_MS;
 }
 
 function waitForExit(child: ReturnType<typeof spawn>): Promise<AgyExit> {

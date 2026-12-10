@@ -17,8 +17,13 @@ import { AgyProvider, OsJailUnavailableError, assertModelPinHonoured } from './p
 import { readAgyToolChunksFromTranscript } from './transcript-tools';
 
 const tmpRoot = mkdtempSync(join(tmpdir(), 'archon-agy-provider-'));
+const sessionsDir = join(tmpRoot, 'provider-sessions');
+const previousSessionsDir = process.env.ARCHON_PROVIDER_SESSIONS_DIR;
+process.env.ARCHON_PROVIDER_SESSIONS_DIR = sessionsDir;
 
 afterAll(() => {
+  if (previousSessionsDir === undefined) delete process.env.ARCHON_PROVIDER_SESSIONS_DIR;
+  else process.env.ARCHON_PROVIDER_SESSIONS_DIR = previousSessionsDir;
   rmSync(tmpRoot, { recursive: true, force: true });
 });
 
@@ -70,7 +75,7 @@ describe('AgyProvider', () => {
       '--sandbox',
       '--dangerously-skip-permissions',
       '--log-file',
-      expect.stringMatching(/\/archon-agy-[^/]+\/agy\.log$/),
+      expect.stringMatching(/\/provider-sessions\/agy\/\.pending-[^/]+\/agy\.log$/),
       '--add-dir',
       '/extra/config',
       '--add-dir',
@@ -155,7 +160,7 @@ describe('AgyProvider', () => {
       '--print-timeout',
       '1m0s',
       '--log-file',
-      expect.stringMatching(/\/archon-agy-[^/]+\/agy\.log$/),
+      expect.stringMatching(/\/provider-sessions\/agy\/\.pending-[^/]+\/agy\.log$/),
     ]);
   });
 
@@ -491,6 +496,12 @@ HOME="$capture_root/author-home" exec "$@"
         throw new Error('first call had no capture root');
       }
       captureRoot = firstResult.captureRoot;
+      // Renamed to the conversation id once AGY reported it.
+      expect(captureRoot).toBe(join(sessionsDir, 'agy', conversationId));
+      const freshArgs = readFileSync(join(argsDir, 'fresh-args.txt'), 'utf8').trim().split('\n');
+      const pendingRoot = freshArgs[freshArgs.indexOf('--capture-root') + 1];
+      expect(pendingRoot).toMatch(/\/provider-sessions\/agy\/\.pending-[^/]+$/);
+      expect(existsSync(pendingRoot)).toBe(false);
       const second = await collect(
         new AgyProvider().sendQuery('second', tmpRoot, conversationId, options)
       );
@@ -507,15 +518,15 @@ HOME="$capture_root/author-home" exec "$@"
         conversationId
       );
       expect(readFileSync(homesFile, 'utf8').trim().split('\n')).toEqual([
-        join(captureRoot, 'author-home'),
+        join(pendingRoot, 'author-home'),
         join(captureRoot, 'author-home'),
       ]);
-      expect(readFileSync(join(argsDir, 'fresh-args.txt'), 'utf8').trim().split('\n')).toEqual([
+      expect(freshArgs).toEqual([
         'run',
         '--policy',
         policy,
         '--capture-root',
-        captureRoot,
+        pendingRoot,
         '--seed-file',
         `${tokenPath}:.gemini/antigravity-cli/antigravity-oauth-token`,
         '--',
@@ -523,7 +534,7 @@ HOME="$capture_root/author-home" exec "$@"
         '--print',
         'first',
         '--log-file',
-        join(captureRoot, 'agy.log'),
+        join(pendingRoot, 'agy.log'),
       ]);
       expect(readFileSync(join(argsDir, 'resumed-args.txt'), 'utf8').trim().split('\n')).toEqual([
         'run',
@@ -539,7 +550,7 @@ HOME="$capture_root/author-home" exec "$@"
         '--conversation',
         conversationId,
         '--log-file',
-        expect.stringMatching(/^\/tmp\/archon-agy-[^/]+\/agy-[0-9a-f-]+\.log$/),
+        expect.stringMatching(new RegExp(`^${captureRoot}/agy-[0-9a-f-]+\\.log$`)),
       ]);
     } finally {
       if (captureRoot) rmSync(captureRoot, { recursive: true, force: true });
@@ -586,6 +597,71 @@ done
       collect(new AgyProvider().sendQuery('second', tmpRoot, conversationId, options))
     ).rejects.toThrow(/no retained capture root or has expired/);
     expect(existsSync(result.captureRoot)).toBe(false);
+  });
+
+  test('keeps a successful run when the session folder cannot be renamed', async () => {
+    const conversationId = 'c0ffee00-0e1d-4f02-baa6-061587e90cd4';
+    const fakeAgy = writeExecutable(
+      'agy-rename-blocked',
+      `#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--log-file" ]; then shift; printf 'Print mode: conversation=%s, sending message\\n' "$AGY_CONVERSATION_ID" > "$1"; fi
+  shift
+done
+printf '%s' "answer"
+`
+    );
+    const fakeSupervisor = writeExecutable(
+      'agy-rename-blocked-supervisor',
+      '#!/bin/sh\nwhile [ "$1" != "--" ]; do if [ "$1" = "--capture-root" ]; then shift; mkdir -p "$1/author-home"; fi; shift; done\nshift\nexec "$@"\n'
+    );
+    const policy = join(tmpRoot, 'rename-blocked-policy.json');
+    writeFileSync(policy, '{}');
+    // A non-empty folder already holds the name, so the rename fails.
+    const blocker = join(sessionsDir, 'agy', conversationId);
+    mkdirSync(blocker, { recursive: true });
+    writeFileSync(join(blocker, 'occupied'), '');
+    const chunks = await collect(
+      new AgyProvider().sendQuery('first', tmpRoot, undefined, {
+        env: { AGY_CONVERSATION_ID: conversationId },
+        assistantConfig: { agyBinaryPath: fakeAgy, transcriptToolEvents: false },
+        nodeConfig: {
+          sandbox: {
+            os: 'bwrap',
+            policy_path: policy,
+            supervisor_bin: fakeSupervisor,
+            fail_closed: true,
+          },
+        },
+      })
+    );
+    const result = chunks.at(-1);
+    expect(result).toMatchObject({ type: 'result', sessionId: conversationId });
+    if (result?.type !== 'result' || !result.captureRoot) throw new Error('no capture root');
+    expect(result.captureRoot).toMatch(/\/agy\/\.pending-[^/]+$/);
+    expect(existsSync(join(blocker, 'occupied'))).toBe(true);
+    rmSync(result.captureRoot, { recursive: true, force: true });
+    rmSync(blocker, { recursive: true, force: true });
+  });
+
+  test('prunes expired session folders only below the provider root', async () => {
+    const fakeAgy = writeExecutable('agy-prune', '#!/bin/sh\nprintf "%s" "ok"\n');
+    const old = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+    const expiredInside = join(sessionsDir, 'agy', '11111111-2222-4333-8444-555555555555');
+    const expiredOtherProvider = join(sessionsDir, 'claude-cli', 'old-session');
+    const expiredOutside = join(tmpRoot, 'archon-agy-legacy-capture');
+    for (const directory of [expiredInside, expiredOtherProvider, expiredOutside]) {
+      mkdirSync(directory, { recursive: true });
+      utimesSync(directory, old, old);
+    }
+    await collect(
+      new AgyProvider().sendQuery('prune', tmpRoot, undefined, {
+        assistantConfig: { agyBinaryPath: fakeAgy, transcriptToolEvents: false },
+      })
+    );
+    expect(existsSync(expiredInside)).toBe(false);
+    expect(existsSync(expiredOtherProvider)).toBe(true);
+    expect(existsSync(expiredOutside)).toBe(true);
   });
 
   test('cleans up a transcript-only capture after an unsupervised run', async () => {

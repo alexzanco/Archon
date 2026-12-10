@@ -1,5 +1,17 @@
-import { existsSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { delimiter, join } from 'node:path';
+import { createLogger, expandTilde, getArchonHome } from '@archon/paths';
 
 /**
  * OS-jail support shared by the community providers that run a CLI inside an
@@ -41,6 +53,17 @@ import { delimiter, join } from 'node:path';
  *   (claude-cli unwraps this envelope; agy uses stdout as-is).
  * - `author-home/` under the capture root holds the CLI's state between turns,
  *   so a resumed turn sees the same conversation.
+ *
+ * ## Session folders
+ *
+ * Capture roots live at `<sessions root>/<providerId>/<sessionId>`, where the
+ * sessions root is `ARCHON_PROVIDER_SESSIONS_DIR` or `<ARCHON_HOME>/provider-sessions`.
+ * A resume opens `<sessionId>` directly; nothing scans for it. A provider that
+ * only learns its session id after the run (agy) starts in a `.pending-*`
+ * folder and renames it once the id is known. Folders untouched for longer
+ * than `ARCHON_PROVIDER_SESSION_RETENTION_MS` (default 7 days) are pruned.
+ * Note that a supervisor may restrict where a capture root can live (for
+ * example to /tmp); point `ARCHON_PROVIDER_SESSIONS_DIR` there when it does.
  */
 
 export interface SupervisorSpec {
@@ -150,6 +173,143 @@ export function buildSupervisedCommand(input: SupervisedCommandInput): {
       ...input.args,
     ],
   };
+}
+
+export const SESSIONS_DIR_ENV = 'ARCHON_PROVIDER_SESSIONS_DIR';
+export const SESSION_RETENTION_ENV = 'ARCHON_PROVIDER_SESSION_RETENTION_MS';
+const DEFAULT_SESSION_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const SESSION_MARKER = 'session.json';
+const PENDING_PREFIX = '.pending-';
+/** Session ids name folders, so only plain UUIDs are accepted. */
+export const SESSION_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+let cachedLog: ReturnType<typeof createLogger> | undefined;
+function getLog(): ReturnType<typeof createLogger> {
+  if (!cachedLog) cachedLog = createLogger('provider.os-jail');
+  return cachedLog;
+}
+
+/** `<sessions root>/<providerId>`, created private (0700) when missing. */
+export function providerSessionsRoot(providerId: string): string {
+  const configured = process.env[SESSIONS_DIR_ENV];
+  const base = configured ? expandTilde(configured) : join(getArchonHome(), 'provider-sessions');
+  const root = join(base, providerId);
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  return root;
+}
+
+/**
+ * Create an empty private session folder. With a session id it is created at
+ * its final name; without one it is a `.pending-*` folder to be renamed by
+ * {@link claimSessionFolder} once the id is known.
+ */
+export function createSessionFolder(providerId: string, sessionId?: string): string {
+  pruneExpiredSessionFolders(providerId);
+  const root = providerSessionsRoot(providerId);
+  if (sessionId === undefined) return mkdtempSync(join(root, PENDING_PREFIX));
+  assertSessionId(sessionId, 'session');
+  const directory = join(root, sessionId);
+  mkdirSync(directory, { mode: 0o700 });
+  return directory;
+}
+
+/**
+ * Open the retained folder of a session for resume. Throws when it is missing
+ * or expired, when it was created for another working directory, or when it has
+ * no isolated HOME to reuse. `label` names the session in errors, e.g.
+ * `AGY conversation`.
+ */
+export function openSessionFolder(
+  providerId: string,
+  sessionId: string,
+  cwd: string,
+  label: string
+): string {
+  assertSessionId(sessionId, label);
+  pruneExpiredSessionFolders(providerId);
+  const directory = join(providerSessionsRoot(providerId), sessionId);
+  const marker = readSessionMarker(directory);
+  if (!marker) {
+    throw new Error(`${label} ${sessionId} has no retained capture root or has expired`);
+  }
+  if (marker.cwd !== cwd) {
+    throw new Error(`${label} ${sessionId} belongs to a different working directory`);
+  }
+  if (!existsSync(join(directory, 'author-home'))) {
+    throw new Error(`${label} ${sessionId} has no reusable isolated HOME`);
+  }
+  return directory;
+}
+
+/**
+ * Rename a pending folder to `<root>/<sessionId>`. Returns the new path, or
+ * undefined when the rename failed (logged); the folder then stays where it was
+ * and the session cannot be resumed.
+ */
+export function claimSessionFolder(
+  providerId: string,
+  directory: string,
+  sessionId: string
+): string | undefined {
+  const target = join(providerSessionsRoot(providerId), sessionId);
+  try {
+    assertSessionId(sessionId, 'session');
+    renameSync(directory, target);
+    return target;
+  } catch (error) {
+    getLog().warn({ err: error, providerId, sessionId }, 'os_jail.session_rename_failed');
+    return undefined;
+  }
+}
+
+/** Record which working directory a session belongs to and refresh its age. */
+export function writeSessionMarker(directory: string, cwd: string): void {
+  writeFileSync(join(directory, SESSION_MARKER), JSON.stringify({ cwd }), { mode: 0o600 });
+  // Pruning uses the folder mtime, so every completed turn extends its lifetime.
+  const now = new Date();
+  utimesSync(directory, now, now);
+}
+
+/** Remove session folders (pending ones included) older than the retention. */
+export function pruneExpiredSessionFolders(providerId: string, now = Date.now()): void {
+  const root = providerSessionsRoot(providerId);
+  const retentionMs = sessionRetentionMs();
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const directory = join(root, entry.name);
+    try {
+      if (now - statSync(directory).mtimeMs > retentionMs) {
+        rmSync(directory, { recursive: true, force: true });
+      }
+    } catch (error) {
+      getLog().warn({ err: error, sessionDir: directory }, 'os_jail.session_prune_failed');
+    }
+  }
+}
+
+function sessionRetentionMs(): number {
+  const configured = Number(process.env[SESSION_RETENTION_ENV]);
+  return Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_SESSION_RETENTION_MS;
+}
+
+function readSessionMarker(directory: string): { cwd: string } | undefined {
+  try {
+    const value: unknown = JSON.parse(readFileSync(join(directory, SESSION_MARKER), 'utf8'));
+    if (
+      value &&
+      typeof value === 'object' &&
+      typeof (value as { cwd?: unknown }).cwd === 'string'
+    ) {
+      return { cwd: (value as { cwd: string }).cwd };
+    }
+  } catch {
+    // Missing or unreadable marker: the session is not resumable.
+  }
+  return undefined;
+}
+
+function assertSessionId(sessionId: string, label: string): void {
+  if (!SESSION_ID_PATTERN.test(sessionId)) throw new Error(`Invalid ${label} ID: ${sessionId}`);
 }
 
 function nonEmptyString(value: unknown): string | undefined {

@@ -1,17 +1,7 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import {
-  existsSync,
-  lstatSync,
-  mkdtempSync,
-  readFileSync,
-  readdirSync,
-  rmSync,
-  statSync,
-  utimesSync,
-  writeFileSync,
-} from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { existsSync, lstatSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createLogger } from '@archon/paths';
 
@@ -23,10 +13,14 @@ import type {
   TokenUsage,
 } from '../../types';
 import {
+  SESSION_ID_PATTERN,
   buildSupervisedCommand,
+  createSessionFolder,
+  openSessionFolder,
   parseSupervisorSpec,
   resolveExecutable,
   resolveSupervisorPath,
+  writeSessionMarker,
   type SupervisorSpec,
 } from '../shared/os-jail';
 import { CLAUDE_CLI_CAPABILITIES } from './capabilities';
@@ -43,10 +37,7 @@ import { parseClaudeCliConfig } from './config';
  * run cannot silently bill the API.
  */
 
-const CAPTURE_PREFIX = 'archon-claude-cli-';
-const SESSION_MARKER = 'session.json';
-const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const DEFAULT_CAPTURE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const PROVIDER_ID = 'claude-cli';
 const TOKEN_ENV = 'CLAUDE_CODE_OAUTH_TOKEN';
 // Archon's strip-cwd-env deletes every CLAUDE_CODE_* variable except auth ones
 // at startup, so the file setting has its own prefix; the old name is a fallback.
@@ -85,11 +76,6 @@ export class ClaudeCliJailError extends Error {
   }
 }
 
-interface SessionMarker {
-  sessionId: string;
-  cwd: string;
-}
-
 interface StreamSummary {
   sessionId?: string;
   model?: string;
@@ -123,13 +109,18 @@ export class ClaudeCliProvider implements IAgentProvider {
     if (!token) throw new Error(`claude-cli has no setup token. ${SETUP_HINT}`);
     const model = options?.model ?? stringValue(nodeConfig.model) ?? config.model;
     const effort = stringValue(nodeConfig.effort) ?? config.effort;
-    if (resumeSessionId && !SESSION_ID.test(resumeSessionId)) {
+    if (resumeSessionId && !SESSION_ID_PATTERN.test(resumeSessionId)) {
       throw new Error(`Invalid Claude session ID: ${resumeSessionId}`);
     }
     const previousCapture =
-      resumeSessionId && supervisor ? findSessionCapture(resumeSessionId, cwd) : undefined;
-    const captureRoot = supervisor ? (previousCapture ?? createCaptureRoot()) : undefined;
+      resumeSessionId && supervisor
+        ? openSessionFolder(PROVIDER_ID, resumeSessionId, cwd, 'Claude session')
+        : undefined;
+    // The session id is chosen up front, so the folder gets its final name now.
     const newSessionId = resumeSessionId ? undefined : randomUUID();
+    const captureRoot = supervisor
+      ? (previousCapture ?? createSessionFolder(PROVIDER_ID, newSessionId))
+      : undefined;
 
     const args = buildClaudeArgs({
       prompt,
@@ -217,8 +208,12 @@ export class ClaudeCliProvider implements IAgentProvider {
       if (resumeSessionId && sessionId !== resumeSessionId) {
         throw new Error(`claude resumed a different session than ${resumeSessionId}`);
       }
+      if (newSessionId && sessionId !== newSessionId) {
+        // The folder is named after the requested id; a resume would not find it.
+        getLog().warn({ requested: newSessionId, sessionId }, 'claude_cli.session_id_mismatch');
+      }
       if (supervisor && captureRoot && sessionId) {
-        writeSessionMarker(captureRoot, { sessionId, cwd });
+        writeSessionMarker(captureRoot, cwd);
       }
       const text = typeof resultEvent.result === 'string' ? resultEvent.result.trim() : '';
       if (!supervisor && text.length > 0) yield { type: 'assistant', content: text };
@@ -480,52 +475,6 @@ function completeLines(text: string, offset: number): { lines: string[]; offset:
   return { lines, offset: end + 1 };
 }
 
-function createCaptureRoot(): string {
-  pruneExpiredCaptures();
-  return mkdtempSync(join(tmpdir(), CAPTURE_PREFIX));
-}
-
-function findSessionCapture(sessionId: string, cwd: string): string {
-  pruneExpiredCaptures();
-  for (const entry of readdirSync(tmpdir(), { withFileTypes: true })) {
-    if (!entry.isDirectory() || !entry.name.startsWith(CAPTURE_PREFIX)) continue;
-    const directory = join(tmpdir(), entry.name);
-    const marker = parseObject(readIfExists(join(directory, SESSION_MARKER)));
-    if (marker?.sessionId !== sessionId) continue;
-    if (marker.cwd !== cwd) {
-      throw new Error(`Claude session ${sessionId} belongs to a different working directory`);
-    }
-    if (!existsSync(join(directory, 'author-home'))) {
-      throw new Error(`Claude session ${sessionId} has no reusable isolated HOME`);
-    }
-    return directory;
-  }
-  throw new Error(`Claude session ${sessionId} has no retained capture root or has expired`);
-}
-
-function writeSessionMarker(directory: string, marker: SessionMarker): void {
-  writeFileSync(join(directory, SESSION_MARKER), JSON.stringify(marker), { mode: 0o600 });
-  const now = new Date();
-  utimesSync(directory, now, now);
-}
-
-function pruneExpiredCaptures(now = Date.now()): void {
-  const configured = Number(process.env.ARCHON_CLAUDE_CLI_CAPTURE_RETENTION_MS);
-  const retention =
-    Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_CAPTURE_RETENTION_MS;
-  for (const entry of readdirSync(tmpdir(), { withFileTypes: true })) {
-    if (!entry.isDirectory() || !entry.name.startsWith(CAPTURE_PREFIX)) continue;
-    const directory = join(tmpdir(), entry.name);
-    try {
-      if (now - statSync(directory).mtimeMs > retention) {
-        rmSync(directory, { recursive: true, force: true });
-      }
-    } catch (error) {
-      getLog().warn({ err: error, captureRoot: directory }, 'claude_cli.capture_prune_failed');
-    }
-  }
-}
-
 function tokenUsage(result: Record<string, unknown>): TokenUsage | undefined {
   const usage = result.usage as Record<string, unknown> | undefined;
   if (!usage) return undefined;
@@ -576,14 +525,6 @@ function parseObject(line: string | undefined): Record<string, unknown> | undefi
     return value && typeof value === 'object' && !Array.isArray(value)
       ? (value as Record<string, unknown>)
       : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function readIfExists(path: string): string | undefined {
-  try {
-    return readFileSync(path, 'utf8');
   } catch {
     return undefined;
   }
