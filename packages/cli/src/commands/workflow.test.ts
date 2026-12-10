@@ -2474,6 +2474,46 @@ describe('workflowResumeCommand', () => {
     expect(codebaseDb.getCodebase).toHaveBeenCalledWith('cb-existing');
   });
 
+  it('resumes the run it resolved instead of searching for another one', async () => {
+    const workflowDb = await import('@archon/core/db/workflows');
+    const codebaseDb = await import('@archon/core/db/codebases');
+    const workflowDiscovery = await import('@archon/workflows/workflow-discovery');
+    const findResumableRun = workflowDb.findResumableRun as ReturnType<typeof mock>;
+    findResumableRun.mockClear();
+
+    (workflowDb.getWorkflowRun as ReturnType<typeof mock>).mockResolvedValueOnce({
+      id: 'run-explicit',
+      workflow_name: 'implement',
+      status: 'failed',
+      user_message: 'add auth',
+      working_path: '/nonexistent/resume-explicit-worktree',
+      codebase_id: 'cb-existing',
+    });
+    (
+      workflowDiscovery.discoverWorkflowsWithConfig as ReturnType<typeof mock>
+    ).mockResolvedValueOnce({
+      workflows: [makeTestWorkflowWithSource({ name: 'implement' })],
+      errors: [],
+    });
+    // Looked up twice: once for discovery, once inside workflowRunCommand.
+    const codebase = {
+      id: 'cb-existing',
+      name: 'owner/repo',
+      default_cwd: '/path/to/main-checkout',
+    };
+    (codebaseDb.getCodebase as ReturnType<typeof mock>)
+      .mockResolvedValueOnce(codebase)
+      .mockResolvedValueOnce(codebase);
+
+    // Reaching the working-path check proves the resolved run was used: a
+    // lookup via findResumableRun (mocked to null) would fail with
+    // "No resumable run found" first.
+    await expect(workflowResumeCommand('run-explicit')).rejects.toThrow(
+      'the working path from the run no longer exists: /nonexistent/resume-explicit-worktree'
+    );
+    expect(findResumableRun).not.toHaveBeenCalled();
+  });
+
   it('fails loudly when getCodebase throws during resume', async () => {
     const workflowDb = await import('@archon/core/db/workflows');
     const codebaseDb = await import('@archon/core/db/codebases');
