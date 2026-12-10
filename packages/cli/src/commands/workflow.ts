@@ -87,6 +87,7 @@ export interface WorkflowRunOptions {
   fromBranch?: string;
   noWorktree?: boolean;
   resume?: boolean;
+  resumeRun?: WorkflowRun;
   codebaseId?: string; // Skips path-based codebase lookup when resume/approve/reject already resolved it
   /**
    * Override the directory used for workflow YAML discovery.
@@ -796,7 +797,7 @@ export async function workflowRunCommand(
       );
     }
 
-    resumable = await workflowDb.findResumableRun(workflowName, cwd);
+    resumable = options.resumeRun ?? (await workflowDb.findResumableRun(workflowName, cwd));
 
     if (!resumable) {
       throw new Error(`No resumable run found for workflow '${workflowName}' at path '${cwd}'.`);
@@ -1569,8 +1570,8 @@ async function resolveDiscoveryCwdForCodebase(
 /**
  * Resume a failed workflow run by ID.
  *
- * Re-executes the workflow with --resume semantics: `workflowRunCommand` locates
- * the prior failed run via findResumableRun and hands it to the executor, which
+ * Re-executes the workflow with --resume semantics: `workflowRunCommand` prepares
+ * the supplied run in its existing working directory for the executor, which
  * skips already-completed nodes (the executor no longer auto-detects on its own).
  */
 export async function workflowResumeCommand(runId: string, json?: boolean): Promise<void> {
@@ -1621,12 +1622,11 @@ export async function workflowResumeCommand(runId: string, json?: boolean): Prom
     ? await resolveDiscoveryCwdForCodebase(runId, run.codebase_id, 'resume')
     : undefined;
 
-  // Re-execute via workflowRunCommand with --resume: it locates the prior failed
-  // run via findResumableRun and skips already-completed nodes (the executor
-  // itself no longer auto-detects resumable runs).
+  // The explicit resume command has already resolved and validated this run.
   try {
     await workflowRunCommand(run.working_path, run.workflow_name, run.user_message ?? '', {
       resume: true,
+      resumeRun: run,
       codebaseId: run.codebase_id ?? undefined,
       discoveryCwd,
     });
