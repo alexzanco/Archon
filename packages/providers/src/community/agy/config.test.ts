@@ -17,6 +17,7 @@ describe('parseAgyConfig', () => {
         sandbox: true,
         dangerouslySkipPermissions: false,
         transcriptToolEvents: false,
+        oauthTokenPath: '~/secrets/agy-token',
       })
     ).toEqual({
       model: 'Gemini 3.1 Pro (High)',
@@ -26,6 +27,7 @@ describe('parseAgyConfig', () => {
       sandbox: true,
       dangerouslySkipPermissions: false,
       transcriptToolEvents: false,
+      oauthTokenPath: '~/secrets/agy-token',
     });
   });
 
@@ -39,6 +41,7 @@ describe('parseAgyConfig', () => {
         sandbox: 'yes',
         dangerouslySkipPermissions: 1,
         transcriptToolEvents: 'yes',
+        oauthTokenPath: '',
       })
     ).toEqual({ additionalDirectories: ['/valid'] });
   });

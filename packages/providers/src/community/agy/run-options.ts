@@ -10,6 +10,8 @@ export interface AgyRunOptions {
   additionalDirectories: string[];
   transcriptToolEvents: boolean;
   supervisor?: SupervisorSpec;
+  /** Configured token file to seed into a fresh jailed HOME; undefined = default. */
+  oauthTokenPath?: string;
 }
 
 export function resolveRunOptions(
@@ -43,6 +45,7 @@ export function resolveRunOptions(
       config.transcriptToolEvents ??
       true,
     supervisor,
+    oauthTokenPath: config.oauthTokenPath,
     additionalDirectories: [
       ...(config.additionalDirectories ?? []),
       ...stringArrayFromNode(nodeConfig?.additionalDirectories),

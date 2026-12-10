@@ -333,6 +333,41 @@ describe('AgyProvider', () => {
     }
   });
 
+  test('seeds the token file configured by assistants.agy.oauthTokenPath', async () => {
+    const fakeAgy = writeExecutable('agy-configured-token', '#!/bin/sh\nprintf "%s" "ok"\n');
+    const fakeSupervisor = writeExecutable(
+      'configured-token-supervisor',
+      '#!/bin/sh\nfor arg in "$@"; do printf "%s\\n" "$arg"; done > "$SUPERVISOR_ARGS_FILE"\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n'
+    );
+    const policy = join(tmpRoot, 'configured-token-policy.json');
+    const argsFile = join(tmpRoot, 'configured-token-args.txt');
+    writeFileSync(policy, '{}');
+    const tokenPath = join(tmpRoot, 'custom-agy-token');
+    writeFileSync(tokenPath, 'configured-token');
+    const options = (oauthTokenPath: string): SendQueryOptions => ({
+      env: { SUPERVISOR_ARGS_FILE: argsFile },
+      assistantConfig: { agyBinaryPath: fakeAgy, transcriptToolEvents: false, oauthTokenPath },
+      nodeConfig: {
+        sandbox: {
+          os: 'bwrap',
+          policy_path: policy,
+          supervisor_bin: fakeSupervisor,
+          fail_closed: true,
+        },
+      },
+    });
+    await collect(new AgyProvider().sendQuery('seed', tmpRoot, undefined, options(tokenPath)));
+    const supervisorArgs = readFileSync(argsFile, 'utf8').trim().split('\n');
+    expect(supervisorArgs[supervisorArgs.indexOf('--seed-file') + 1]).toBe(
+      `${tokenPath}:.gemini/antigravity-cli/antigravity-oauth-token`
+    );
+
+    const missing = join(tmpRoot, 'missing-agy-token');
+    await expect(
+      collect(new AgyProvider().sendQuery('seed', tmpRoot, undefined, options(missing)))
+    ).rejects.toThrow(`assistants.agy.oauthTokenPath ${missing} does not exist`);
+  });
+
   test('keeps an explicitly enabled provider sandbox inside an OS jail', async () => {
     const fakeAgy = writeExecutable(
       'agy-explicit-inner-sandbox',

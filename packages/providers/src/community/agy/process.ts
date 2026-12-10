@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { expandTilde } from '@archon/paths';
 
 import type { SendQueryOptions } from '../../types';
 import {
@@ -34,7 +35,8 @@ export function startAgyPrint(
   options: SendQueryOptions | undefined,
   supervisor: SupervisorSpec | undefined,
   captureRoot: string,
-  reuseCaptureRoot: boolean
+  reuseCaptureRoot: boolean,
+  oauthTokenPath: string | undefined
 ): RunningAgyPrint {
   const abortSignal = options?.abortSignal;
   if (abortSignal?.aborted) {
@@ -48,7 +50,8 @@ export function startAgyPrint(
     environment,
     supervisor,
     captureRoot,
-    reuseCaptureRoot
+    reuseCaptureRoot,
+    oauthTokenPath
   );
   const child = spawn(wrapped.command, wrapped.args, {
     cwd,
@@ -107,7 +110,8 @@ function wrapWithSupervisor(
   environment: Record<string, string>,
   spec: SupervisorSpec | undefined,
   captureRoot: string,
-  reuseCaptureRoot: boolean
+  reuseCaptureRoot: boolean,
+  oauthTokenPath: string | undefined
 ): WrappedAgy {
   if (!spec) return { command: binaryPath, args: agyArgs, env: environment, usesSupervisor: false };
   const supervisorPath = resolveSupervisorPath(spec);
@@ -115,15 +119,9 @@ function wrapWithSupervisor(
     // fail_closed: false explicitly permits an unconfined run.
     return { command: binaryPath, args: agyArgs, env: environment, usesSupervisor: false };
   }
-  const tokenPath = process.env.HOME
-    ? join(process.env.HOME, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
-    : undefined;
   // A fresh isolated HOME has no AGY login; seed the host's token file into it.
   // A reused HOME already holds it.
-  const seedArgs =
-    !reuseCaptureRoot && tokenPath && existsSync(tokenPath)
-      ? ['--seed-file', `${tokenPath}:.gemini/antigravity-cli/antigravity-oauth-token`]
-      : [];
+  const seedArgs = reuseCaptureRoot ? [] : tokenSeedArgs(oauthTokenPath);
   // Archon never builds the policy: it passes the per-node policy path through
   // and prefixes the AGY command with the supervisor.
   const command = buildSupervisedCommand({
@@ -136,6 +134,24 @@ function wrapWithSupervisor(
     args: agyArgs,
   });
   return { ...command, env: environment, usesSupervisor: true };
+}
+
+/** Where AGY looks for its token, relative to HOME (inside and outside the jail). */
+const AGY_TOKEN_FILE = '.gemini/antigravity-cli/antigravity-oauth-token';
+
+function tokenSeedArgs(configuredPath: string | undefined): string[] {
+  if (configuredPath) {
+    const tokenPath = expandTilde(configuredPath);
+    if (!existsSync(tokenPath)) {
+      throw new Error(`assistants.agy.oauthTokenPath ${tokenPath} does not exist`);
+    }
+    return ['--seed-file', `${tokenPath}:${AGY_TOKEN_FILE}`];
+  }
+  // The default is optional: without it AGY may still authenticate another way.
+  const tokenPath = process.env.HOME ? join(process.env.HOME, AGY_TOKEN_FILE) : undefined;
+  return tokenPath && existsSync(tokenPath)
+    ? ['--seed-file', `${tokenPath}:${AGY_TOKEN_FILE}`]
+    : [];
 }
 
 function waitForExit(child: ReturnType<typeof spawn>): Promise<AgyExit> {

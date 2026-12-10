@@ -111,7 +111,8 @@ export class AgyProvider implements IAgentProvider {
           ? { ...runOptions.supervisor, failClosed: true }
           : runOptions.supervisor,
         transcriptCapture.directory,
-        previousCapture !== undefined
+        previousCapture !== undefined,
+        runOptions.oauthTokenPath
       );
       retainTranscriptCapture = run.usesSupervisor || previousCapture !== undefined;
       if (transcriptCapture && runOptions.transcriptToolEvents) {
