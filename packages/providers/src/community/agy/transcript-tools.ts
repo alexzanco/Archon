@@ -41,16 +41,7 @@ export async function readAgyToolChunksFromLog(logFilePath: string): Promise<Mes
   if (!conversationId) return [];
 
   const appDataDir = extractAppDataDir(logText) ?? FALLBACK_APP_DATA_DIR;
-  const transcriptPath = join(
-    appDataDir,
-    'brain',
-    conversationId,
-    '.system_generated',
-    'logs',
-    'transcript_full.jsonl'
-  );
-
-  return readAgyToolChunksFromTranscript(transcriptPath);
+  return readAgyToolChunksFromTranscript(agyTranscriptPath(appDataDir, conversationId));
 }
 
 export async function* tailAgyToolChunksFromLog(
@@ -175,14 +166,7 @@ function resolveTranscriptLocation(
   const conversationId = extractConversationId(logText);
   if (!conversationId) return undefined;
   const appDataDir = extractAppDataDir(logText) ?? FALLBACK_APP_DATA_DIR;
-  const transcriptPath = join(
-    appDataDir,
-    'brain',
-    conversationId,
-    '.system_generated',
-    'logs',
-    'transcript_full.jsonl'
-  );
+  const transcriptPath = agyTranscriptPath(appDataDir, conversationId);
   if (captureRoot && !isPathBelow(transcriptPath, captureRoot)) return undefined;
   return {
     conversationId,
@@ -194,8 +178,16 @@ export function agyConversationIdFromLog(logText: string): string | undefined {
   return extractConversationId(logText);
 }
 
-export function agyTranscriptPathFromLog(logText: string, captureRoot: string): string | undefined {
-  return resolveTranscriptLocation(logText, captureRoot)?.transcriptPath;
+/** Where AGY keeps a conversation's transcript below its app data directory. */
+export function agyTranscriptPath(appDataDir: string, conversationId: string): string {
+  return join(
+    appDataDir,
+    'brain',
+    conversationId,
+    '.system_generated',
+    'logs',
+    'transcript_full.jsonl'
+  );
 }
 
 function isPathBelow(candidate: string, root: string): boolean {

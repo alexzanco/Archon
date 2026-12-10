@@ -17,6 +17,12 @@ export interface AgyProviderDefaults {
   dangerouslySkipPermissions?: boolean;
   /** Best-effort: read AGY's private transcript after print mode and emit tool chunks. */
   transcriptToolEvents?: boolean;
+  /**
+   * Host AGY OAuth token file seeded into a fresh OS-jailed HOME (`~` allowed).
+   * Default: `~/.gemini/antigravity-cli/antigravity-oauth-token`, seeded only
+   * when it exists. A configured path must exist.
+   */
+  oauthTokenPath?: string;
 }
 
 /**
@@ -57,6 +63,10 @@ export function parseAgyConfig(raw: Record<string, unknown>): AgyProviderDefault
 
   if (typeof raw.transcriptToolEvents === 'boolean') {
     config.transcriptToolEvents = raw.transcriptToolEvents;
+  }
+
+  if (typeof raw.oauthTokenPath === 'string' && raw.oauthTokenPath) {
+    config.oauthTokenPath = raw.oauthTokenPath;
   }
 
   return config;

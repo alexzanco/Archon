@@ -192,8 +192,6 @@ export type MessageChunk =
       sessionId?: string;
       tokens?: TokenUsage;
       structuredOutput?: unknown;
-      /** Retained isolated AGY HOME for supervised runs, including accounting metadata. */
-      captureRoot?: string;
       isError?: boolean;
       errorSubtype?: string;
       /** SDK-provided error detail strings. Populated when isError is true. */
@@ -485,7 +483,8 @@ export interface CredentialSpec {
  * introspection API and exposes it through a dedicated endpoint).
  */
 export type ProviderCredentialCatalog =
-  { kind: 'static'; specs: CredentialSpec[] } | { kind: 'dynamic' };
+  | { kind: 'static'; specs: CredentialSpec[] }
+  | { kind: 'dynamic' };
 
 /**
  * Registration entry for a provider in the provider registry.
